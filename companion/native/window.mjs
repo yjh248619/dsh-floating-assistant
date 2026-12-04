@@ -821,7 +821,11 @@ export function createNativeWindow(options) {
         // 滚轮说明用户在翻内容，选区高亮坐标会随滚动失效：置 wheelCleared 让上层清选区，
         // 但**不吞**滚轮——原有滚动回调必须照跑，否则正文就滚不动了。
         if (state.selectionActive === true || state.selecting !== null) state.wheelCleared = true
-        if (options.onWheel?.(delta, state.data) === true) invalidate()
+        // 滚轮落在原文区还是正文区，决定滚哪一段：把客户区坐标一起传上去。
+        // lParam 带的是屏幕坐标，换成客户区才和鼠标回调同一坐标系。
+        const cursor = {}
+        const wheelPoint = u.GetCursorPos(cursor) === true ? { x: cursor.x - state.x, y: cursor.y - state.y } : null
+        if (options.onWheel?.(delta, state.data, wheelPoint) === true) invalidate()
         return 0
       }
       case WM.ERASEBKGND:

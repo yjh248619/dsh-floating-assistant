@@ -116,6 +116,23 @@ export function panelLayout(state, width = MODES.panel.width, height = MODES.pan
   }
 }
 
+/**
+ * 原文可滚动区域（DIP）。滚轮路由用它判断"这次滚的是原文还是正文"，没有原文时返回 null。
+ *
+ * 坐标与 panelLayout 同一套 DIP；调用方把鼠标的客户区物理坐标除 scale 再比。
+ */
+export function sourceZone(state, width = MODES.panel.width, height = MODES.panel.height) {
+  const layout = panelLayout(state, width, height)
+  if (layout.sourceHeight <= 0) return null
+  return {
+    x: PANEL.padding + PANEL.sourcePadding,
+    y: layout.bodyTop + 19,
+    width: Math.max(0, layout.contentWidth - PANEL.sourcePadding * 2),
+    height: Math.max(0, layout.sourceHeight - 25),
+  }
+}
+
+
 /** 标题栏按钮（DIP）：右侧依次是收起/展开、最小化到任务栏、追问、选文件、复制、关闭；从**实际宽度**的右边往左排。 */
 export function panelButtons(state, width = MODES.panel.width) {
   // 视觉顺序（左→右）：最小化到任务栏（—）、收起/展开（⌃/⌄）、追问、选文件、复制、关闭。
@@ -413,19 +430,41 @@ export function paintPanel(painter, width, height, state, scale) {
   if (layout.sourceHeight > 0) {
     const sourceX = PANEL.padding * s
     const sourceY = layout.bodyTop * s
+    const sourceTextX = (PANEL.padding + PANEL.sourcePadding) * s
+    const sourceTextW = Math.max(0, layout.contentWidth - PANEL.sourcePadding * 2) * s
+    const sourceViewTop = sourceY + 19 * s
+    const sourceViewHeight = Math.max(0, layout.sourceHeight * s - 25 * s)
     // 原文区：去掉蓝色背景，只保留左侧竖条作为视觉锚点。
     painter.fillRoundRect(sourceX, sourceY + 12 * s, 3 * s, Math.max(0, layout.sourceHeight - 24) * s, 1.5 * s, p.accentColor)
     painter.text(state.sourceLabel ?? '原文', (PANEL.padding + PANEL.sourcePadding) * s, sourceY + 4 * s, (layout.contentWidth - PANEL.sourcePadding * 2) * s, 14 * s, { size: 9.5 * s, bold: true, color: p.labelTertiaryColor })
-    // 原文独立裁剪，极窄窗口或连续长词也不能侵入回答区。原文也参与选择（用户经常要连原文一起复制）。
+    // 原文也参与选择（用户经常要连原文一起复制），并且能像正文一样滚动：
+    // 以前用 maxHeight 把超出的行直接裁掉，多出来的部分既看不到、也没法选。
+    const sourceScroll = Number.isFinite(state.sourceScroll) ? Math.max(0, state.sourceScroll) : 0
     recorder.begin('source', '')
-    painter.setClip((PANEL.padding + PANEL.sourcePadding) * s, sourceY + 19 * s, (layout.contentWidth - PANEL.sourcePadding * 2) * s, Math.max(0, layout.sourceHeight - 25) * s)
-    drawText(recorder.wrap(painter), state.source, (PANEL.padding + PANEL.sourcePadding) * s, sourceY + 19 * s, (layout.contentWidth - PANEL.sourcePadding * 2) * s, {
+    painter.setClip(sourceTextX, sourceViewTop, sourceTextW, sourceViewHeight)
+    const sourceContent = drawText(recorder.wrap(painter), state.source, sourceTextX, sourceViewTop - sourceScroll * s, sourceTextW, {
       size: 11.5 * s,
       lineHeight: 16 * s,
       color: p.labelSecondaryColor,
-      maxHeight: Math.max(0, layout.sourceHeight - 25) * s,
+      // 给一个很大但有限的预算：极长原文也不会把一整帧画到几十万像素高。
+      maxHeight: 4000 * s,
     })
     painter.resetClip()
+    state.sourceContentHeight = sourceContent / s
+    state.sourceViewHeight = sourceViewHeight / s
+    const maxSourceScroll = Math.max(0, state.sourceContentHeight - state.sourceViewHeight)
+    const clamped = Math.min(maxSourceScroll, sourceScroll)
+    if (state.sourceScroll !== clamped) state.sourceScroll = clamped
+    if (maxSourceScroll > 0 && sourceViewHeight > 0) {
+      // 和正文同款的细滑块：只在真的能滚时出现，位置贴原文区右侧。
+      const visible = Math.min(state.sourceViewHeight, Math.max(18, (state.sourceViewHeight / state.sourceContentHeight) * state.sourceViewHeight))
+      const offset = (state.sourceScroll / maxSourceScroll) * (state.sourceViewHeight - visible)
+      painter.fillRoundRect((dipWidth - PANEL.padding + 2) * s, (layout.bodyTop + 19 + offset) * s, PANEL.scrollbarWidth * s, visible * s, (PANEL.scrollbarWidth / 2) * s, p.borderColor)
+    }
+  } else {
+    state.sourceContentHeight = 0
+    state.sourceViewHeight = 0
+    state.sourceScroll = 0
   }
 
   // 回答里出现公式就先把 MathJax 拉起来（约 400ms，只一次）；没就绪的这几十帧先画原始 TeX，
@@ -442,16 +481,31 @@ export function paintPanel(painter, width, height, state, scale) {
   // 滚动条单独占据右侧留白，长正文不会与滑块叠在一起。
   painter.setClip(PANEL.padding * s, clipTop, (layout.contentWidth - 8) * s, Math.max(0, clipBottom - clipTop))
   const contentHeight = drawTurns(recorder.wrap(painter), recorder, state, PANEL.padding * s, clipTop - state.scroll * s, (layout.contentWidth - 8) * s, s, p, clipTop, clipBottom)
-  // 选区高亮：画在正文之上（半透明强调色，不遮字）。先画高亮再画"复制"胶囊。
+  painter.resetClip()
+  // 选区高亮：半透明强调色，不遮字。原文区与正文区各自裁剪后**分别**画——
+  // 只画在正文裁剪里的话，原文那一段会被整块裁掉（实测现象：原文能选中、但不变蓝）。
   const selection = state.selection
   let selectionRectsCache = []
   if (selection !== null && selection !== undefined && model.fragments.length > 0) {
     selectionRectsCache = selectionRects(model, selection)
+    const sourceBottom = (layout.bodyTop + layout.sourceHeight) * s + 1
+    const sourceRects = []
+    const contentRects = []
     for (const rect of selectionRectsCache) {
-      painter.fillRect(rect.x, rect.y, rect.w, rect.h, p.selectionColor)
+      if (layout.sourceHeight > 0 && rect.y < sourceBottom) sourceRects.push(rect)
+      else contentRects.push(rect)
+    }
+    if (sourceRects.length > 0) {
+      painter.setClip(PANEL.padding * s, layout.bodyTop * s, layout.contentWidth * s, layout.sourceHeight * s)
+      for (const rect of sourceRects) painter.fillRect(rect.x, rect.y, rect.w, rect.h, p.selectionColor)
+      painter.resetClip()
+    }
+    if (contentRects.length > 0) {
+      painter.setClip(PANEL.padding * s, clipTop, (layout.contentWidth - 8) * s, Math.max(0, clipBottom - clipTop))
+      for (const rect of contentRects) painter.fillRect(rect.x, rect.y, rect.w, rect.h, p.selectionColor)
+      painter.resetClip()
     }
   }
-  painter.resetClip()
   state.contentHeight = contentHeight / s
   state.model = model
   state.docText = modelText(model)

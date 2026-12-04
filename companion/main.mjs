@@ -41,7 +41,7 @@ import {
 } from './history.mjs'
 import { buildContextLabel } from './labels.mjs'
 import { hitTest, isCollapsed, normalizeRange, selectionText, wordRangeAt } from './text-layout.mjs'
-import { MODES, PANEL, menuRowAt, paintMenu, paintPanel, panelHit, panelHitZone } from './native/ui.mjs'
+import { MODES, PANEL, menuRowAt, paintMenu, paintPanel, panelHit, panelHitZone, sourceZone } from './native/ui.mjs'
 import { ensureMathReady } from './native/math.mjs'
 import { detectAgentHostForPid } from './native/inject.mjs'
 import { ocrLast, ocrScreenRect } from './native/ocr.mjs'
@@ -275,6 +275,10 @@ function createPanelUi() {
     model: null,
     /** 最近一次绘制的全文（排障与 /status 用；正式复制走 selectionText 取选区）。 */
     docText: '',
+    /** 原文区独立滚动（DIP）：长原文以前被 maxHeight 硬裁，现在可上下滚。 */
+    sourceScroll: 0,
+    sourceContentHeight: 0,
+    sourceViewHeight: 0,
   }
 }
 
@@ -761,14 +765,31 @@ function createPanelWindow(record) {
     onRightClick() {
       return false
     },
-    onWheel(delta, data) {
+    onWheel(delta, data, point) {
       if (data.mode !== 'panel') return false
-      // 滚轮先清选区：内容整体位移后，上一帧算好的高亮矩形就指向别的字了；
-      // 清掉比"让高亮停在错的地方"安全（下一次拖选会重新算）。
-      const cleared = clearSelection(record)
+      const size = currentPanelSize(record)
+      // 滚轮按位置分流：落在原文区就滚原文，否则滚正文。
+      // 不再"一滚就清选区"——片段坐标每帧按当前滚动量重算，选区跟着文字走才是对的。
+      if (point !== null && point !== undefined) {
+        const zone = sourceZone(data, size.width, size.height)
+        const px = point.x / size.scale
+        const py = point.y / size.scale
+        if (zone !== null && px >= zone.x && px <= zone.x + zone.width && py >= zone.y && py <= zone.y + zone.height) {
+          const contentH = Number(data.sourceContentHeight) || 0
+          const viewH = Number(data.sourceViewHeight) || 0
+          const maxSourceScroll = Math.max(0, contentH - viewH)
+          if (maxSourceScroll > 0) {
+            const next = Math.min(maxSourceScroll, Math.max(0, (Number(data.sourceScroll) || 0) - Math.sign(delta) * 40))
+            if (next === data.sourceScroll) return false
+            data.sourceScroll = next
+            return true
+          }
+          return false
+        }
+      }
       const maxScroll = Math.max(0, data.contentHeight - data.viewHeight)
       const next = Math.min(maxScroll, Math.max(0, data.scroll - Math.sign(delta) * 60))
-      if (next === data.scroll) return cleared
+      if (next === data.scroll) return false
       data.scroll = next
       return true
     },
@@ -1927,6 +1948,7 @@ function openPanel(record, action, selection, status, error = '') {
   record.ui.context = selection === null || typeof selection.context !== 'string' ? '' : selection.context
   record.ui.status = status
   record.ui.scroll = 0
+  record.ui.sourceScroll = 0
   // 新开一张卡（或同一张卡换内容）就是新一段对话：历史、选区、文本模型全部重来。
   // 追问不经过 openPanel（它只在"新开一轮 base"时被调），所以这里清空不会误伤追问。
   resetHistory(record.history)
