@@ -9,6 +9,7 @@
 import { rgb } from './gdi.mjs'
 import { formatChars } from '../labels.mjs'
 import { ensureMathReady, isMathReady, renderMath } from './math.mjs'
+import { addFragment, createModel, modelText, selectionRects, wrapPainter } from '../text-layout.mjs'
 
 /** 深浅主题共用同一层级：正文底色、引用底色、蓝色强调与辅助文本。 */
 export const THEMES = {
@@ -40,6 +41,8 @@ export function palette(dark) {
     accentColor: rgb(t.accent),
     dangerColor: rgb(t.danger),
     successColor: rgb(t.success),
+    /** 选区高亮：强调色的半透明版（分层窗实测支持带 alpha 的实心画刷，悬停底色同源）。 */
+    selectionColor: rgb(t.accent, dark ? 0x55 : 0x4d),
     // 不可用状态（例如还没有回答时的"复制"）
     disabledColor: rgb(dark ? '#53627a' : '#b1bed0'),
   }
@@ -88,8 +91,10 @@ export function panelLayout(state, width = MODES.panel.width, height = MODES.pan
   const sourceHeight = source === '' ? 0 : Math.min(PANEL.sourceMaxHeight, 32 + sourceLines * 16, Math.max(0, bodyHeight - 56))
   // 上下文提示和回答标签同处一行，不额外侵占正文高度。
   const contextLine = state.context === undefined || state.context === '' ? 0 : 16
-  // 问一问卡在原文下面多一行「问：…」；只占一行，长问题在输入条/会话历史里看。
-  const question = typeof state.question === 'string' ? state.question : ''
+  // 多轮对话把「问 / 答」一起放进滚动区（问题行不再单独占页面顶部的一条）。
+  // 只有旧的单轮状态（没有 turns）才沿用"问题行 + 回答"的老布局。
+  const hasTurns = Array.isArray(state.turns) && state.turns.length > 0
+  const question = hasTurns || typeof state.question !== 'string' ? '' : state.question
   const questionHeight = question === '' ? 0 : 34
   const questionTop = bodyTop + sourceHeight + (sourceHeight > 0 ? 8 : 0)
   const answerLabelTop = questionTop + questionHeight + (questionHeight > 0 ? 6 : 0)
@@ -191,6 +196,11 @@ export function panelHit(x, y, state, width = MODES.panel.width) {
   if (state.deepBox !== null && state.deepBox !== undefined) {
     const box = state.deepBox
     if (x >= box.x && x <= box.x + box.width && y >= box.y && y <= box.y + box.height) return 'deep'
+  }
+  // 选区末尾的「复制」胶囊：命中优先级和页脚按钮一致（压在正文上，但只占一小块）。
+  const copyBox = state.selectionCopyBox
+  if (copyBox !== null && copyBox !== undefined) {
+    if (x >= copyBox.x && x <= copyBox.x + copyBox.width && y >= copyBox.y && y <= copyBox.y + copyBox.height) return 'copy-selection'
   }
   return 'body'
 }
@@ -342,7 +352,8 @@ function paintPanelStrip(painter, width, state, s, p, dipWidth) {
           ? p.dangerColor
           : p.labelTertiaryColor
   painter.fillCircle((dipWidth - 206) * s, stripHeight / 2, 4.5 * s, statusColor)
-  const hasAnswer = typeof state.answer === 'string' && state.answer !== ''
+  const hasAnswer = (typeof state.answer === 'string' && state.answer !== '')
+    || (Array.isArray(state.turns) && state.turns.some((turn) => turn !== null && turn !== undefined && typeof turn.answer === 'string' && turn.answer !== ''))
   const hasSource = typeof state.source === 'string' && state.source !== ''
   for (const button of panelButtons(state, dipWidth)) {
     const disabled = (button.id === 'copy' && !hasAnswer) || (button.id === 'ask' && !hasSource) || (button.id === 'file' && state.action !== 'ask')
@@ -370,6 +381,11 @@ export function paintPanel(painter, width, height, state, scale) {
     return
   }
   const layout = panelLayout(state, dipWidth, dipHeight)
+  // 正文的可选择文本模型：每画一个可选的 token 就往里追加一个片段（物理像素坐标）。
+  // 命中/高亮/复制都读这一份，所以"屏幕上画在哪"和"选中的是哪几个字"不可能分叉。
+  const model = createModel()
+  const recorder = createFragmentRecorder(model)
+  state.selectionCopyBox = null
   painter.fillRoundRect(0, 0, width, height, MODES.panel.radius * s, p.menuColor)
 
   // 蓝色图标底座在 16~42，标题从 52 起；右侧五个按钮（min/fold/ask/copy/close）占 160px，标题让开。
@@ -377,7 +393,8 @@ export function paintPanel(painter, width, height, state, scale) {
   drawIcon(painter, actionIcon(state.action), 21 * s, 16 * s, 16 * s, p.accentColor, s)
   painter.text(actionTitle(state.action), 52 * s, 13 * s, Math.max(40, dipWidth - 254) * s, 23 * s, { size: 14 * s, bold: true, color: p.labelPrimaryColor })
   // "DSH" 水印移除：标题栏保持干净，品牌感由整体配色和圆角传达。
-  const hasAnswer = typeof state.answer === 'string' && state.answer !== ''
+  const hasAnswer = (typeof state.answer === 'string' && state.answer !== '')
+    || (Array.isArray(state.turns) && state.turns.some((turn) => turn !== null && turn !== undefined && typeof turn.answer === 'string' && turn.answer !== ''))
   const hasSource = typeof state.source === 'string' && state.source !== ''
   for (const button of panelButtons(state, dipWidth)) {
     // 没有内容可复制 / 没有原文可追问时把按钮画成灰的，让“点了没反应”变成“看得出点不了”。
@@ -387,7 +404,7 @@ export function paintPanel(painter, width, height, state, scale) {
     const centerY = (button.y + button.size / 2) * s
     if (active) painter.fillRoundRect(button.x * s, button.y * s, button.size * s, button.size * s, 9 * s, p.hoverColor)
     const color = disabled ? p.disabledColor : active ? p.accentColor : p.labelTertiaryColor
-    // 折叠按钮按"点一下会怎样"换箭头：展开时向上（收起）、收起时向下（展开）。
+    // 折叠按钮按"点一下会怎样"换箭头：展开时向上（收起），收起时向下（展开）。
     const icon = panelButtonIcon(state, button.id)
     drawIcon(painter, icon, centerX - 8 * s, centerY - 8 * s, 16 * s, color, s)
   }
@@ -399,9 +416,10 @@ export function paintPanel(painter, width, height, state, scale) {
     // 原文区：去掉蓝色背景，只保留左侧竖条作为视觉锚点。
     painter.fillRoundRect(sourceX, sourceY + 12 * s, 3 * s, Math.max(0, layout.sourceHeight - 24) * s, 1.5 * s, p.accentColor)
     painter.text(state.sourceLabel ?? '原文', (PANEL.padding + PANEL.sourcePadding) * s, sourceY + 4 * s, (layout.contentWidth - PANEL.sourcePadding * 2) * s, 14 * s, { size: 9.5 * s, bold: true, color: p.labelTertiaryColor })
-    // 原文独立裁剪，极窄窗口或连续长词也不能侵入回答区。
+    // 原文独立裁剪，极窄窗口或连续长词也不能侵入回答区。原文也参与选择（用户经常要连原文一起复制）。
+    recorder.begin('source', '')
     painter.setClip((PANEL.padding + PANEL.sourcePadding) * s, sourceY + 19 * s, (layout.contentWidth - PANEL.sourcePadding * 2) * s, Math.max(0, layout.sourceHeight - 25) * s)
-    painter.paragraph(state.source, (PANEL.padding + PANEL.sourcePadding) * s, sourceY + 19 * s, (layout.contentWidth - PANEL.sourcePadding * 2) * s, {
+    drawText(recorder.wrap(painter), state.source, (PANEL.padding + PANEL.sourcePadding) * s, sourceY + 19 * s, (layout.contentWidth - PANEL.sourcePadding * 2) * s, {
       size: 11.5 * s,
       lineHeight: 16 * s,
       color: p.labelSecondaryColor,
@@ -410,37 +428,47 @@ export function paintPanel(painter, width, height, state, scale) {
     painter.resetClip()
   }
 
-  if (layout.questionHeight > 0) {
-    const qx = PANEL.padding * s
-    const qy = layout.questionTop * s
-    const qw = Math.max(0, layout.contentWidth - 8) * s
-    painter.fillRoundRect(qx, qy, qw, layout.questionHeight * s, 8 * s, p.accentSoftColor)
-    const qLabel = state.askTurn > 0 ? '问 ' + state.askTurn : '问'
-    painter.text(qLabel, qx + 10 * s, qy + 8 * s, 34 * s, 16 * s, { size: 10.5 * s, bold: true, color: p.accentColor })
-    painter.setClip(qx + 46 * s, qy + 4 * s, Math.max(0, qw - 54 * s), 26 * s)
-    painter.paragraph(state.question, qx + 46 * s, qy + 7 * s, Math.max(0, qw - 54 * s), {
-      size: 11.5 * s,
-      lineHeight: 16 * s,
-      color: p.labelPrimaryColor,
-      maxHeight: 26 * s,
-    })
-    painter.resetClip()
+  // 回答里出现公式就先把 MathJax 拉起来（约 400ms，只一次）；没就绪的这几十帧先画原始 TeX，
+  // 就绪后由 main.mjs 统一刷新重绘成排版好的公式。
+  if (state.hasMath !== true) {
+    const turnsForMath = Array.isArray(state.turns) ? state.turns : []
+    state.hasMath = turnsForMath.some((turn) => turn !== null && turn !== undefined && hasMathSyntax(turn.answer === undefined ? '' : turn.answer)) || hasMathSyntax(state.answer === undefined ? '' : state.answer)
   }
-
-  painter.text(actionBodyLabel(state.action), PANEL.padding * s, layout.answerLabelTop * s, 48 * s, 16 * s, { size: 10.5 * s, bold: true, color: p.labelTertiaryColor })
-  if (layout.contextLine > 0) {
-    painter.text('已结合上下文', (dipWidth - PANEL.padding - 90) * s, layout.answerLabelTop * s, 90 * s, 16 * s, { size: 9.5 * s, color: p.labelTertiaryColor })
-  }
-
+  if (state.hasMath === true && !isMathReady()) void ensureMathReady()
   const clipTop = layout.answerTop * s
   // 底部留一点内边距：滚动内容被裁时不会紧贴状态条的分隔线。
   const clipBottom = (layout.bodyTop + layout.bodyHeight - BOTTOM_INSET) * s
   state.viewHeight = Math.max(0, layout.answerHeight - BOTTOM_INSET)
   // 滚动条单独占据右侧留白，长正文不会与滑块叠在一起。
   painter.setClip(PANEL.padding * s, clipTop, (layout.contentWidth - 8) * s, Math.max(0, clipBottom - clipTop))
-  const contentHeight = drawAnswer(painter, state, PANEL.padding * s, clipTop - state.scroll * s, (layout.contentWidth - 8) * s, s, p, clipTop, clipBottom)
+  const contentHeight = drawTurns(recorder.wrap(painter), recorder, state, PANEL.padding * s, clipTop - state.scroll * s, (layout.contentWidth - 8) * s, s, p, clipTop, clipBottom)
+  // 选区高亮：画在正文之上（半透明强调色，不遮字）。先画高亮再画"复制"胶囊。
+  const selection = state.selection
+  let selectionRectsCache = []
+  if (selection !== null && selection !== undefined && model.fragments.length > 0) {
+    selectionRectsCache = selectionRects(model, selection)
+    for (const rect of selectionRectsCache) {
+      painter.fillRect(rect.x, rect.y, rect.w, rect.h, p.selectionColor)
+    }
+  }
   painter.resetClip()
   state.contentHeight = contentHeight / s
+  state.model = model
+  state.docText = modelText(model)
+  // 选区末尾的「复制」胶囊：拖选出选区后手指不用再跑回标题栏。
+  if (selectionRectsCache.length > 0) {
+    const last = selectionRectsCache[selectionRectsCache.length - 1]
+    const boxW = 46 * s
+    const boxH = 22 * s
+    const footerTop = height - PANEL.footerHeight * s
+    let bx = last.x + last.w + 6 * s
+    if (bx + boxW > width - 6 * s) bx = Math.max(6 * s, last.x - boxW - 6 * s)
+    let by = last.y + last.h - boxH
+    by = Math.min(Math.max(6 * s, by), footerTop - boxH - 6 * s)
+    painter.fillRoundRect(bx, by, boxW, boxH, 8 * s, p.accentColor)
+    painter.text('复制', bx + 12 * s, by + 3 * s, boxW - 16 * s, 16 * s, { size: 11 * s, color: 0xffffffff })
+    state.selectionCopyBox = { x: bx / s, y: by / s, width: boxW / s, height: boxH / s }
+  }
 
   const maxScroll = Math.max(0, state.contentHeight - state.viewHeight)
   if (state.scroll > maxScroll) state.scroll = maxScroll
@@ -517,25 +545,144 @@ export function paintPanel(painter, width, height, state, scale) {
   painter.strokeRoundRect(0.5 * s, 0.5 * s, width - s, height - s, MODES.panel.radius * s, p.borderColor, Math.max(1, s))
 }
 
-/** 画答案（markdown-lite + LaTeX 公式），返回内容高度（物理像素）。 */
-function drawAnswer(painter, state, x, y, width, s, p, clipTop, clipBottom) {
-  if (state.answer === '') {
-    if (state.status === 'running' || state.status === 'reading') {
-      painter.fillCircle(x + 2 * s, y + 6 * s, 3.5 * s, p.accentColor)
-      painter.text(state.status === 'reading' ? (state.action === 'ask' ? '正在读取窗口/文件…' : '正在获取所选文本…') : '正在整理回答…', x + 12 * s, y + 1 * s, width - 12 * s, 18 * s, { size: 11.5 * s, color: p.labelTertiaryColor })
-      return 20 * s
-    }
-    painter.text('暂无文本输出', x, y, width, 18 * s, { size: 13 * s, color: p.labelTertiaryColor })
-    return 26 * s
+/**
+ * 片段记录器：把"实际画出来的 token"按顺序喂给 text-layout 的模型。
+ *
+ * 为什么记在这里而不是另算一份布局：painter.text 的坐标就是屏幕上最终生效的坐标，
+ * 记录它等于零成本拿到"所见即所选中"，不会和换行/公式/裁剪产生第二套真相。
+ */
+function createFragmentRecorder(model) {
+  let lastY = null
+  let breakNext = false
+  let kind = 'answer'
+  let turnId = ''
+  const push = (text, x, y, w, h) => {
+    if (typeof text !== 'string' || text === '') return
+    // 同一行内的 token y 相同；换行、换块、换轮都会让 y 变化 → 复制时补一个换行。
+    const lineBreak = breakNext || (lastY !== null && Math.abs(y - lastY) > 0.5)
+    addFragment(model, text, x, y, w, h, { kind, turnId, lineBreak })
+    lastY = y
+    breakNext = false
   }
+  return {
+    /** 开始一个可选区块（原文 / 问题 / 某一轮回答）：跨块之间补换行。 */
+    begin(nextKind, nextTurnId) {
+      kind = nextKind
+      turnId = nextTurnId === undefined || nextTurnId === null ? '' : String(nextTurnId)
+      lastY = null
+      breakNext = model.fragments.length > 0
+    },
+    /** 公式块/行内公式：公式是图形，没有 token 文本，按整块记一个 '$tex$' 原子片段。 */
+    math(tex, x, y, w, h) {
+      const body = typeof tex === 'string' ? tex.trim() : ''
+      if (body === '' || !(w > 0) || !(h > 0)) return
+      const lineBreak = breakNext || (lastY !== null && Math.abs(y - lastY) > 0.5)
+      addFragment(model, '$' + body + '$', x, y, w, h, { kind, turnId, lineBreak })
+      lastY = y
+      breakNext = false
+    },
+    wrap(painter) {
+      return wrapPainter(painter, push)
+    },
+  }
+}
+
+/**
+ * 画"多轮对话"正文：原文之上按轮排列（标题 → 问题 → 回答），轮间一条细分隔线。
+ *
+ * 轮数上限由 history.mjs 保证（最多 5 轮），这里只负责排版与裁剪：
+ * 返回内容总高度（物理像素），滚动范围按它算。
+ */
+function drawTurns(painter, recorder, state, x, startY, width, s, p, clipTop, clipBottom) {
+  const turns = Array.isArray(state.turns) ? state.turns : []
+  let cursor = startY
+  // 迁移期兜底：没有 turns 但有单轮 answer 时按一段话画（旧行为，不至于白屏）。
+  if (turns.length === 0) {
+    const answer = typeof state.answer === 'string' ? state.answer : ''
+    if (answer !== '') {
+      recorder.begin('answer', '')
+      cursor += drawAnswerText(painter, answer, x, cursor, width, s, p, clipTop, clipBottom, recorder)
+    } else if (state.status === 'running' || state.status === 'reading') {
+      if (cursor > clipTop - 600 * s && cursor < clipBottom + 600 * s) {
+        painter.fillCircle(x + 2 * s, cursor + 6 * s, 3.5 * s, p.accentColor)
+        painter.text(state.status === 'reading' ? (state.action === 'ask' ? '正在读取窗口/文件…' : '正在获取所选文本…') : '正在整理回答…', x + 12 * s, cursor + 1 * s, width - 12 * s, 18 * s, { size: 11.5 * s, color: p.labelTertiaryColor })
+      }
+      cursor += 20 * s
+    } else if (state.status === 'error' && typeof state.error === 'string' && state.error !== '') {
+      if (cursor > clipTop - 600 * s && cursor < clipBottom + 600 * s) painter.text(state.error, x, cursor, width, 18 * s, { size: 12 * s, color: p.dangerColor })
+      cursor += 20 * s
+    } else if (cursor > clipTop - 600 * s && cursor < clipBottom + 600 * s) {
+      painter.text('暂无文本输出', x, cursor, width, 18 * s, { size: 13 * s, color: p.labelTertiaryColor })
+      cursor += 26 * s
+    }
+    return cursor - startY
+  }
+  for (let i = 0; i < turns.length; i += 1) {
+    const turn = turns[i]
+    if (turn === null || typeof turn !== 'object') continue
+    const near = cursor > clipTop - 900 * s && cursor < clipBottom + 900 * s
+    if (i > 0) {
+      // 轮与轮之间：细分隔线 + 间距。比纯空白更能说明"下面是新的一轮"。
+      if (near) painter.line(x, cursor, x + width, cursor, p.dividerColor, 1)
+      cursor += 12 * s
+    }
+    // 轮标题：base 轮写动作名（解释/总结/翻译），追问轮写「问 N」。
+    const title = turn.kind === 'ask' ? '问 ' + String(i + 1) : actionBodyLabel(state.action)
+    if (near) painter.text(title, x, cursor, 90 * s, 16 * s, { size: 10.5 * s, bold: true, color: p.labelTertiaryColor })
+    cursor += 16 * s
+    // 问题（只有追问轮有）：整行可选中，复制时能看出"这句回答是在答什么"。
+    const question = typeof turn.question === 'string' ? turn.question : ''
+    if (question !== '') {
+      recorder.begin('question', turn.id)
+      cursor += drawText(recorder.wrap(painter), question, x + 12 * s, cursor, Math.max(40 * s, width - 12 * s), {
+        size: 11.5 * s,
+        lineHeight: 16 * s,
+        color: p.labelSecondaryColor,
+      })
+      cursor += 4 * s
+    }
+    // 回答：每一轮都按 markdown-lite 画块（标题/列表/代码/公式/表格…）。
+    const answer = typeof turn.answer === 'string' ? turn.answer : ''
+    if (answer !== '') {
+      recorder.begin('answer', turn.id)
+      cursor += drawAnswerText(painter, answer, x, cursor, width, s, p, clipTop, clipBottom, recorder)
+    } else if (turn.status === 'running') {
+      if (near) {
+        painter.fillCircle(x + 2 * s, cursor + 6 * s, 3.5 * s, p.accentColor)
+        painter.text(turn.kind === 'ask' && i > 0 ? '正在整理回答…' : '正在整理回答…', x + 12 * s, cursor + 1 * s, width - 12 * s, 18 * s, { size: 11.5 * s, color: p.labelTertiaryColor })
+      }
+      cursor += 20 * s
+    }
+    if (turn.status === 'error' && typeof turn.error === 'string' && turn.error !== '') {
+      if (near) painter.text(turn.error, x, cursor, width, 18 * s, { size: 11.5 * s, color: p.dangerColor })
+      cursor += 20 * s
+    } else if (turn.status === 'stopped' && answer !== '') {
+      if (near) painter.text('已停止', x, cursor, width, 16 * s, { size: 10 * s, color: p.labelTertiaryColor })
+      cursor += 16 * s
+    }
+    cursor += 4 * s
+  }
+  return cursor - startY
+}
+
+/**
+ * 画一段 markdown-lite 文本的块（原来 drawAnswer 的主体）。
+ *
+ * @returns 这一段占的高度（物理像素）。公式块在没有 MathJax 时按原始 TeX 画，
+ *   就绪后整块换排版（由 main.mjs 触发重绘）。
+ */
+function drawAnswerText(painter, text, x, y, width, s, p, clipTop, clipBottom, recorder) {
   // 回答里出现公式就先把 MathJax 拉起来（约 400ms，只一次）；没就绪的这几十帧先画原始 TeX，
   // 就绪后由 main.mjs 统一刷新重绘成排版好的公式。
-  if (state.hasMath !== true) state.hasMath = hasMathSyntax(state.answer)
-  if (state.hasMath === true && !isMathReady()) void ensureMathReady()
-  const blocks = parseBlocks(state.answer)
+  const blocks = parseBlocks(text)
   let cursor = y
   const bodySize = 12.5 * s
   const lineHeight = 17 * s
+  // 行内公式也要能选中：MathJax 就绪后公式是字形轮廓（没有 token 文本），
+  // 所以让 drawRichText 把公式盒的位置回调出来，按整块记一个 '$tex$' 原子片段。
+  const onMath = (tex, mx, my, mw, mh) => {
+    if (recorder !== null && recorder !== undefined) recorder.math(tex, mx, my, mw, mh)
+  }
   for (const block of blocks) {
     const near = cursor > clipTop - 600 * s && cursor < clipBottom + 600 * s
     if (block.kind === 'math') {
@@ -557,20 +704,21 @@ function drawAnswer(painter, state, x, y, width, s, p, clipTop, clipBottom) {
         if (near) {
           const left = x + Math.max(0, (width - use.width) / 2)
           paintMathBox(painter, use, left, cursor + 10 * s + use.height, p.labelPrimaryColor)
+          onMath(block.tex, left, cursor + 2 * s, use.width, Math.max(boxHeight, lineHeight))
         }
         cursor += Math.max(boxHeight + 20 * s, lineHeight + 6 * s)
       }
     } else if (block.kind === 'heading') {
       const size = (block.level <= 1 ? 15 : 14) * s
       cursor += near
-        ? drawText(painter, block.text, x, cursor + 4 * s, width, { size, lineHeight: size * 1.45, bold: true, color: p.labelPrimaryColor })
+        ? drawText(painter, block.text, x, cursor + 4 * s, width, { size, lineHeight: size * 1.45, bold: true, color: p.labelPrimaryColor, onMath })
         : measureText(painter, block.text, width, size, size * 1.45, true)
       cursor += 4 * s
     } else if (block.kind === 'bullet' || block.kind === 'ordered') {
       const marker = block.kind === 'ordered' ? String(block.marker) + '.' : '•'
-      painter.text(marker, x, cursor, 18 * s, lineHeight, { size: bodySize, color: p.labelSecondaryColor })
+      if (near) painter.text(marker, x, cursor, 18 * s, lineHeight, { size: bodySize, color: p.labelSecondaryColor })
       cursor += near
-        ? drawText(painter, block.text, x + 14 * s, cursor, width - 14 * s, { size: bodySize, lineHeight, color: p.labelPrimaryColor })
+        ? drawText(painter, block.text, x + 14 * s, cursor, width - 14 * s, { size: bodySize, lineHeight, color: p.labelPrimaryColor, onMath })
         : measureText(painter, block.text, width - 14 * s, bodySize, lineHeight, false)
       cursor += 2 * s
     } else if (block.kind === 'code') {
@@ -586,7 +734,7 @@ function drawAnswer(painter, state, x, y, width, s, p, clipTop, clipBottom) {
       cursor += boxHeight + 4 * s
     } else if (block.kind === 'quote') {
       const used = near
-        ? drawText(painter, block.text, x + 10 * s, cursor, width - 10 * s, { size: bodySize, lineHeight, color: p.labelSecondaryColor })
+        ? drawText(painter, block.text, x + 10 * s, cursor, width - 10 * s, { size: bodySize, lineHeight, color: p.labelSecondaryColor, onMath })
         : measureText(painter, block.text, width - 10 * s, bodySize, lineHeight, false)
       if (near) painter.fillRect(x, cursor + 2 * s, 2 * s, Math.max(3, used - 3 * s), p.accentColor)
       cursor += used + 3 * s
@@ -603,15 +751,16 @@ function drawAnswer(painter, state, x, y, width, s, p, clipTop, clipBottom) {
       cursor += 16 * s
     } else {
       cursor += near
-        ? drawText(painter, block.text, x, cursor, width, { size: bodySize, lineHeight, color: p.labelPrimaryColor })
+        ? drawText(painter, block.text, x, cursor, width, { size: bodySize, lineHeight, color: p.labelPrimaryColor, onMath })
         : measureText(painter, block.text, width, bodySize, lineHeight, false)
       cursor += 3 * s
     }
   }
-  return cursor - (clipTop - state.scroll * s)
+  return cursor - y
 }
 
 // ---------------------------------------------------------------- 公式（LaTeX）
+
 
 /** 行内公式：`$...$` 或 `\(...\)`；display 公式（`$$...$$` / `\[...\]`）由 parseBlocks 单独成块。 */
 const INLINE_MATH = /\$([^$\n]+?)\$|\\\(([\s\S]+?)\\\)/g
@@ -716,7 +865,7 @@ function splitInlineStyles(text) {
  * 行内公式的 ascent/depth 比文字大时把这一行的行高撑开，避免上下行贴住。
  */
 function drawRichText(painter, text, x, y, width, options) {
-  const { size, lineHeight, color = 0xff000000, bold = false, mono = false, dryRun = false } = options
+  const { size, lineHeight, color = 0xff000000, bold = false, mono = false, dryRun = false, onMath = null } = options
   const segments = splitInlineMath(text)
   let cursorX = x
   let lineTop = y
@@ -748,6 +897,9 @@ function drawRichText(painter, text, x, y, width, options) {
       if (boxHeight + 2 > lineHeightCur) lineHeightCur = boxHeight + 2
       wrapIfNeeded(box.width + 1)
       if (!dryRun) paintMathBox(painter, box, cursorX, lineTop + size * 0.9, color)
+      // 公式是字形轮廓、没有 token 文本：把盒子位置交给调用方记成"原子片段"，
+      // 否则一段带行内公式的正文复制出来会静默丢掉公式。
+      if (dryRun !== true && typeof onMath === 'function') onMath(segment.tex, cursorX, lineTop, box.width + 1, lineHeightCur)
       cursorX += box.width + 1
     } else {
       for (const styled of splitInlineStyles(segment.text)) {

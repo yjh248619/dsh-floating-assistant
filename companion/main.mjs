@@ -26,7 +26,21 @@ import { createGdi } from './native/gdi.mjs'
 import { captureScreenRect } from './native/capture.mjs'
 import { createNativeWindow, hitTestCode } from './native/window.mjs'
 import { createAskBar } from './native/askbar.mjs'
+import {
+  activeTurn,
+  allText,
+  appendDelta,
+  capTurns,
+  createHistory,
+  failTurn,
+  finishTurn,
+  resetHistory,
+  startAskTurn,
+  startBaseTurn,
+  stopTurn as stopHistoryTurn,
+} from './history.mjs'
 import { buildContextLabel } from './labels.mjs'
+import { hitTest, isCollapsed, normalizeRange, selectionText, wordRangeAt } from './text-layout.mjs'
 import { MODES, PANEL, menuRowAt, paintMenu, paintPanel, panelHit, panelHitZone } from './native/ui.mjs'
 import { ensureMathReady } from './native/math.mjs'
 import { detectAgentHostForPid } from './native/inject.mjs'
@@ -253,6 +267,14 @@ function createPanelUi() {
     minimized: false,
     /** 真的缩进了 Windows 任务栏（系统 ShowWindow(SW_MINIMIZE)，点任务栏按钮回来）。 */
     taskbarMinimized: false,
+    /** 正文选区：`{ start, end }` 是 docText 的全局偏移；null = 没有选区。 */
+    selection: null,
+    /** 是否正在拖选（窗口层同步过来；拖选期间不重排、不做流式插入）。 */
+    selecting: false,
+    /** 最近一次绘制算出的可选择文本模型（命中/高亮/复制都读它，见 text-layout.mjs）。 */
+    model: null,
+    /** 最近一次绘制的全文（排障与 /status 用；正式复制走 selectionText 取选区）。 */
+    docText: '',
   }
 }
 
@@ -645,9 +667,24 @@ function createPanelWindow(record) {
       }
       return false
     },
-    onMouseDown() {
-      // 拖动交给标题栏（HTCAPTION），客户区一律按点击处理
+    onMouseDown(x, y) {
+      // 拖动交给标题栏（HTCAPTION）。客户区默认按点击处理，但**落在字上**时要进拖选：
+      // 正文是自绘的分层窗，没有系统控件，选区完全靠我们自己按片段矩形算。
+      if (isSelectableAt(record, x, y, window.scale())) return 'select'
       return 'click'
+    },
+    onSelectStart(x, y) {
+      return beginSelection(record, x, y)
+    },
+    onSelectUpdate(x, y) {
+      return updateSelection(record, x, y)
+    },
+    onSelectEnd(x, y) {
+      endSelection(record, x, y)
+      return true
+    },
+    onDoubleClick(x, y) {
+      return selectWordAt(record, x, y)
     },
     onDragEnd(x, y) {
       if (record.panel.mode === 'hidden') return
@@ -726,9 +763,12 @@ function createPanelWindow(record) {
     },
     onWheel(delta, data) {
       if (data.mode !== 'panel') return false
+      // 滚轮先清选区：内容整体位移后，上一帧算好的高亮矩形就指向别的字了；
+      // 清掉比"让高亮停在错的地方"安全（下一次拖选会重新算）。
+      const cleared = clearSelection(record)
       const maxScroll = Math.max(0, data.contentHeight - data.viewHeight)
       const next = Math.min(maxScroll, Math.max(0, data.scroll - Math.sign(delta) * 60))
-      if (next === data.scroll) return false
+      if (next === data.scroll) return cleared
       data.scroll = next
       return true
     },
@@ -786,6 +826,11 @@ function createPanel() {
     run: null,
     /** 这张卡当前绑的选区（继续追问时复用；关闭窗口即释放）。 */
     selection: null,
+    /**
+     * 多轮历史（纯状态模块 history.mjs）：base 轮（解释/总结/翻译）+ 追问轮，最多 5 轮。
+     * 单独放在 record 而不是 ui 里：它是"数据"，不是"这一帧怎么画"。
+     */
+    history: createHistory(),
     /** 问一问的宿主会话 id；为 null 时下一次提问按首问处理。 */
     askSessionId: null,
     /** 这张卡下一次首问的模式：quick | deep。 */
@@ -885,6 +930,11 @@ function clickPanel(record, cssX, cssY, data) {
     if (record.ui.action === 'ask') void pickFileFor(record).catch((error) => reportError('pick-file-for', error))
     return true
   }
+  if (hit === 'copy-selection') {
+    // 选区末尾的「复制」胶囊：复制选区本身，不是整段回答。
+    void copyAnswer(record)
+    return true
+  }
   if (hit === 'close') {
     closePanel(record)
     return true
@@ -927,6 +977,14 @@ function refreshPanel(record) {
     /** 「思考中」首字前的等待起点（0/null = 不在等）；页脚据此走秒。 */
     thinkingSince: record.ui.thinkingSince ?? null,
     reasoningChars: record.ui.reasoningChars ?? 0,
+    /** 多轮历史：渲染按它逐轮画；空数组时 UI 退回旧的单轮 question/answer 字段。 */
+    turns: record.history.turns,
+    /** 可选择文本模型：每次 paint 重算并回填，命中与高亮都读它。 */
+    model: record.ui.model ?? null,
+    /** 正文选区（docText 的全局偏移）；null = 没有选区。 */
+    selection: record.ui.selection ?? null,
+    selecting: record.ui.selecting === true,
+    docText: record.ui.docText ?? '',
   })
 }
 
@@ -1675,19 +1733,134 @@ function flashFeedback(text) {
   const record = activePanel()
   if (record !== null) setCopyFeedback(record, text)
 }
+/**
+ * 复制入口。优先级：**选区** → 整卡多轮全文 → 当前这一轮。
+ *
+ * 为什么选区优先：用户拖着选了一段，再点复制时想要的显然只有那段；
+ * 把整张卡塞进剪贴板会让人粘贴出一大坨。没有选区时才退回"整卡"。
+ */
 async function copyAnswer(record) {
-  if (record.ui.answer === '') {
+  const payload = copyPayloadFor(record)
+  if (payload === '') {
     setCopyFeedback(record, '没有可复制的内容')
     return
   }
   let copied = false
   try {
     const { writeClipboardText } = await import('./win32.mjs')
-    copied = writeClipboardText(api, record.ui.answer) !== false
+    copied = writeClipboardText(api, payload) !== false
   } catch (error) {
     reportError('copy', error)
   }
   setCopyFeedback(record, copied ? '已复制' : '复制失败')
+}
+
+/** 这次复制到底复制什么（没有可复制的返回空串）。 */
+function copyPayloadFor(record) {
+  const model = record.ui.model
+  const selection = record.ui.selection
+  if (model !== null && model !== undefined && selection !== null && selection !== undefined) {
+    const picked = selectionText(model, selection)
+    if (picked.trim() !== '') return picked
+  }
+  const full = allText(record.history).trim()
+  if (full !== '') return full
+  return typeof record.ui.answer === 'string' ? record.ui.answer : ''
+}
+
+// ---------------------------------------------------------------- 正文选择
+
+/**
+ * 鼠标（物理客户区坐标）是否落在某个可选片段上。
+ *
+ * 复制胶囊要先排除：它画在选区末尾、常常压在正文上，点它是"复制"而不是"重新开始选"，
+ * 否则用户永远点不到那个胶囊（一按就变成新的拖选）。胶囊盒存的是 DIP，这里换回物理像素比。
+ */
+function isSelectableAt(record, x, y, scale) {
+  const model = record.ui.model
+  if (model === null || model === undefined || !Array.isArray(model.fragments)) return false
+  const s = Number.isFinite(scale) && scale > 0 ? scale : 1
+  const box = record.ui.selectionCopyBox
+  if (box !== null && box !== undefined) {
+    const bx = box.x * s
+    const by = box.y * s
+    const bw = box.width * s
+    const bh = box.height * s
+    if (x >= bx && x <= bx + bw && y >= by && y <= by + bh) return false
+  }
+  for (const fragment of model.fragments) {
+    if (fragment === null || fragment === undefined) continue
+    if (x >= fragment.x && x <= fragment.x + fragment.w && y >= fragment.y && y <= fragment.y + fragment.h) return true
+  }
+  return false
+}
+
+/** 开始拖选：锚点记在全局字符偏移上，之后每次移动只更新焦点。 */
+function beginSelection(record, x, y) {
+  const model = record.ui.model
+  if (model === null || model === undefined) return false
+  const offset = hitTest(model, x, y)
+  record.selAnchor = offset
+  record.ui.selection = { start: offset, end: offset }
+  record.ui.selecting = true
+  // 选区存在期间窗口层才去查 Ctrl+C（MVP 不承诺键盘复制，这里只同步状态）。
+  if (panelReady(record)) record.window.setSelectionActive(true)
+  return true
+}
+
+/** 拖选中：更新焦点。窗口层自己 invalidate，这里不再 refresh（避免每帧两次重绘）。 */
+function updateSelection(record, x, y) {
+  if (record.selAnchor === null || record.selAnchor === undefined) return false
+  const model = record.ui.model
+  if (model === null || model === undefined) return false
+  record.ui.selection = normalizeRange(model, record.selAnchor, hitTest(model, x, y))
+  return true
+}
+
+/** 松手：收尾成最终选区；退化成一个点就当没选（不显示高亮与胶囊）。 */
+function endSelection(record, x, y) {
+  const model = record.ui.model
+  if (record.selAnchor !== null && record.selAnchor !== undefined && model !== null && model !== undefined) {
+    record.ui.selection = normalizeRange(model, record.selAnchor, hitTest(model, x, y))
+  }
+  record.selAnchor = null
+  record.ui.selecting = false
+  if (isCollapsed(record.ui.selection)) record.ui.selection = null
+  if (panelReady(record)) record.window.setSelectionActive(record.ui.selection !== null)
+  refreshPanel(record)
+}
+
+/** 双击选词（拉丁整词 / CJK 单字 / 标点单字）。 */
+function selectWordAt(record, x, y) {
+  const model = record.ui.model
+  if (model === null || model === undefined) return false
+  const range = wordRangeAt(model, hitTest(model, x, y))
+  record.selAnchor = null
+  record.ui.selecting = false
+  record.ui.selection = isCollapsed(range) ? null : range
+  if (panelReady(record)) record.window.setSelectionActive(record.ui.selection !== null)
+  refreshPanel(record)
+  return true
+}
+
+/** 清掉这张卡的选区（滚轮 / Esc / 换内容时用）。返回是否真的清过。 */
+function clearSelection(record) {
+  if (record === null || record === undefined) return false
+  const had = record.ui.selection !== null && record.ui.selection !== undefined
+  record.selAnchor = null
+  record.ui.selection = null
+  record.ui.selecting = false
+  if (panelReady(record)) record.window.setSelectionActive(false)
+  return had
+}
+
+/** Esc 的兜底：把所有卡的选区清掉（菜单优先，保持"Esc 先收菜单"的老行为）。 */
+function clearSelections() {
+  let changed = false
+  for (const record of panels) {
+    if (clearSelection(record)) changed = true
+  }
+  return changed
 }
 
 /** 页脚回执（1.6s 后自动消失；每扇窗口各一个定时器）。 */
@@ -1754,6 +1927,19 @@ function openPanel(record, action, selection, status, error = '') {
   record.ui.context = selection === null || typeof selection.context !== 'string' ? '' : selection.context
   record.ui.status = status
   record.ui.scroll = 0
+  // 新开一张卡（或同一张卡换内容）就是新一段对话：历史、选区、文本模型全部重来。
+  // 追问不经过 openPanel（它只在"新开一轮 base"时被调），所以这里清空不会误伤追问。
+  resetHistory(record.history)
+  record.selAnchor = null
+  record.ui.selection = null
+  record.ui.selecting = false
+  if (panelReady(record)) record.window.setSelectionActive(false)
+  record.ui.model = null
+  record.ui.docText = ''
+  // base 轮先进历史；读原文失败时下面补一刀 failTurn（history 的状态机只前进一次）。
+  record.baseTurn = startBaseTurn(record.history, { question: '' })
+  capTurns(record.history)
+  if (status === 'error') failTurn(record.history, record.baseTurn.id, error)
   // 首字前的等待：从这一轮开始就走秒（读材料/等模型都算"在动"）。
   if (status === 'running' || status === 'reading') startThinkingTicker(record)
   else stopThinkingTicker(record)
@@ -2563,6 +2749,11 @@ async function startAskRun(record, question, fresh, mode = 'quick') {
   const deep = mode === 'deep'
   record.ui.question = text
   record.ui.askTurn = fresh ? 1 : record.ui.askTurn + 1
+  // 这一轮进历史。真·问一问卡的首问也是 ask 轮：没有 base 轮时不必硬造一个空轮。
+  const turnId = startAskTurn(record.history, { question: text }).id
+  capTurns(record.history)
+  // 新问题进来，正文会整体重排：旧选区偏移不再指向原来的字，直接清掉。
+  clearSelection(record)
   record.ui.answer = ''
   record.ui.error = ''
   record.ui.copyFeedback = ''
@@ -2601,6 +2792,9 @@ async function startAskRun(record, question, fresh, mode = 'quick') {
   }
 
   const url = DSH_ORIGIN + '/api/dsh-floating-assistant/ask/side' + (fresh ? '' : '/followup')
+  // 新会话（首问 / 加文件后重开 / 上一会话过期）要把上一轮答案当背景带过去；
+  // 已有会话靠宿主重放历史，不重复带（否则同一段背景会进两次 prompt）。
+  const seed = fresh ? previousSeedFor(record) : null
   const body = fresh
     ? {
         question: text,
@@ -2610,6 +2804,7 @@ async function startAskRun(record, question, fresh, mode = 'quick') {
         source: askSourceFor(record),
         mode: record.askMode,
         ...(material === null ? {} : { material }),
+        ...(seed === null ? {} : { previous: seed }),
       }
     : { sessionId: record.askSessionId, question: text }
   const uiState = record.ui
@@ -2675,6 +2870,11 @@ async function startAskRun(record, question, fresh, mode = 'quick') {
               uiState.answer = event.text !== '' ? event.text : uiState.answer
               // 宿主说这一轮是被掐断的（/stop 或客户端断开）：页脚要如实写「已停止」。
               uiState.status = event.stopped === true ? 'stopped' : 'done'
+              // 历史收尾（同 startRun：done.text 为空时保留流式半截）。
+              if (turnId !== null) {
+                if (event.stopped === true) stopHistoryTurn(record.history, turnId)
+                else finishTurn(record.history, turnId, { text: event.text, usage: event.usage, model: event.model })
+              }
               if (event.usage !== null && typeof event.usage === 'object') uiState.usage = event.usage
               if (typeof event.model === 'string' && event.model !== '') uiState.model = event.model
               stopThinkingTicker(record)
@@ -2689,6 +2889,7 @@ async function startAskRun(record, question, fresh, mode = 'quick') {
             } else if (event.type === 'error') {
               uiState.status = 'error'
               uiState.error = event.message
+              if (turnId !== null) failTurn(record.history, turnId, event.message)
               stopThinkingTicker(record)
               state.lastAsk = {
                 sourcePid: Number.isFinite(record.selection?.sourcePid) ? record.selection.sourcePid : null,
@@ -2707,6 +2908,7 @@ async function startAskRun(record, question, fresh, mode = 'quick') {
         const now = Date.now()
         if (pending !== '' && now - lastPaint > 80) {
           uiState.answer += pending
+          if (turnId !== null) appendDelta(record.history, turnId, pending)
           pending = ''
           lastPaint = now
           refreshPanel(record)
@@ -2714,14 +2916,18 @@ async function startAskRun(record, question, fresh, mode = 'quick') {
       }
       if (pending !== '') {
         uiState.answer += pending
+        if (turnId !== null) appendDelta(record.history, turnId, pending)
         refreshPanel(record)
       }
     } catch (error) {
       if (controller.signal.aborted) return
       uiState.status = 'error'
       uiState.error = error instanceof Error ? error.message : String(error)
+      if (turnId !== null) failTurn(record.history, turnId, uiState.error)
       refreshPanel(record)
     } finally {
+      // 被掐断的这一轮也要在历史里收尾，否则它会永远停在 running（页脚与轮次都对不上）。
+      if (controller.signal.aborted && turnId !== null) stopHistoryTurn(record.history, turnId)
       if (record.run === runState) record.run = null
       refreshPanel(record)
     }
@@ -2739,6 +2945,32 @@ function menuActionOf(row) {
   return 'explain'
 }
 
+/**
+ * 从解释/总结卡第一次追问：把上一轮的问答当"背景"带进新会话。
+ *
+ * 为什么要单独带：问一问的追问历史活在宿主的 ask session 里，而解释/总结是另一条
+ * 一次性请求、不在那个 session 里。不把上一份答案带过去，用户问"这里再展开"时模型
+ * 根本不知道"这里"指哪段解释——表现为答非所问，且很难看出是丢了上下文。
+ * 取"最近一轮已完成、且不是正在跑的那轮"；没有就返回 null（纯问一问卡的首问就是这种）。
+ */
+function previousSeedFor(record) {
+  const turns = record?.history?.turns
+  if (!Array.isArray(turns)) return null
+  const running = activeTurn(record.history)
+  for (let i = turns.length - 1; i >= 0; i -= 1) {
+    const turn = turns[i]
+    if (running !== null && turn.id === running.id) continue
+    if (turn.status !== 'done' && turn.status !== 'stopped') continue
+    const answer = typeof turn.answer === 'string' ? turn.answer.trim() : ''
+    if (answer === '') continue
+    return {
+      question: typeof turn.question === 'string' ? turn.question : '',
+      answer,
+    }
+  }
+  return null
+}
+
 function startRun(record, action, selection = state.selection) {
   if (record === null || record === undefined) return
   if (selection === null || typeof selection.text !== 'string' || selection.text.trim() === '') return
@@ -2751,6 +2983,8 @@ function startRun(record, action, selection = state.selection) {
   const text = selection.text
   const context = typeof selection.context === 'string' ? selection.context : ''
   const uiState = record.ui
+  // 这一轮在历史里的 id：delta/done/error 全靠它回填，迟到帧由 history.mjs 自己忽略。
+  const turnId = record.baseTurn === null || record.baseTurn === undefined ? null : record.baseTurn.id
   void (async () => {
     try {
       const response = await fetch(DSH_ORIGIN + '/api/dsh-floating-assistant/run', {
@@ -2794,10 +3028,17 @@ function startRun(record, action, selection = state.selection) {
               uiState.status = event.stopped === true ? 'stopped' : 'done'
               if (event.usage !== null && typeof event.usage === 'object') uiState.usage = event.usage
               if (typeof event.model === 'string' && event.model !== '') uiState.model = event.model
+              // 历史收尾：done.text 为空表示宿主只给了状态（断连/被停），
+              // 这时 history.mjs 保留流式收到的半截，不会把答案抹空。
+              if (turnId !== null) {
+                if (event.stopped === true) stopHistoryTurn(record.history, turnId)
+                else finishTurn(record.history, turnId, { text: event.text, usage: event.usage, model: event.model })
+              }
               stopThinkingTicker(record)
             } else if (event.type === 'error') {
               uiState.status = 'error'
               uiState.error = event.message
+              if (turnId !== null) failTurn(record.history, turnId, event.message)
               stopThinkingTicker(record)
             }
           }
@@ -2806,6 +3047,7 @@ function startRun(record, action, selection = state.selection) {
         const now = Date.now()
         if (pending !== '' && now - lastPaint > 80) {
           uiState.answer += pending
+          if (turnId !== null) appendDelta(record.history, turnId, pending)
           pending = ''
           lastPaint = now
           refreshPanel(record)
@@ -2813,14 +3055,18 @@ function startRun(record, action, selection = state.selection) {
       }
       if (pending !== '') {
         uiState.answer += pending
+        if (turnId !== null) appendDelta(record.history, turnId, pending)
         refreshPanel(record)
       }
     } catch (error) {
       if (controller.signal.aborted) return
       uiState.status = 'error'
       uiState.error = error instanceof Error ? error.message : String(error)
+      if (turnId !== null) failTurn(record.history, turnId, uiState.error)
       refreshPanel(record)
     } finally {
+      // 被掐断的这一轮也要在历史里收尾，否则它会永远停在 running（页脚与轮次都对不上）。
+      if (controller.signal.aborted && turnId !== null) stopHistoryTurn(record.history, turnId)
       // 这轮 stream 结束就清掉 run（换成下一轮时才保留新的）；否则 /status 会一直显示 running。
       if (record.run === runState) record.run = null
       refreshPanel(record)
@@ -2864,7 +3110,15 @@ async function handleGesture(gesture, isCurrent) {
     const rect = panelScreenRect(record)
     return rect !== null && inRect(gesture, rect)
   })
-  if (overMenu || overPanel) return
+  // **按下点**也要判：在卡片里起手拖选、松手时拖到卡片外面，只看落点会把这次操作
+  // 当成外部划词——接着 UIA/剪贴板兜底会去注入 Ctrl+C，把用户在别处的选区/剪贴板搞乱。
+  const pressPoint = { x: Number(gesture.downX ?? gesture.x), y: Number(gesture.downY ?? gesture.y) }
+  const overPanelPress = panels.some((record) => {
+    if (record.panel.mode === 'hidden' || record.ui.taskbarMinimized === true) return false
+    const rect = panelScreenRect(record)
+    return rect !== null && inRect(pressPoint, rect)
+  })
+  if (overMenu || overPanel || overPanelPress) return
   const selection = {
     text: '',
     /** 这段文字是从哪一步读到的（uia-prefetch / uia-fresh / clipboard / preset）。 */
@@ -3025,7 +3279,11 @@ function startHook() {
       buttons.middle = middle
 
       const escapeDown = (Number(api.GetAsyncKeyState(VK_ESCAPE)) & 0x8000) !== 0
-      if (escapeDown && !escapePressed && menu.visible) hideMenu('escape')
+      // Esc 的两级语义：菜单开着先收菜单（老行为）；没有菜单时清正文选区。
+      if (escapeDown && !escapePressed) {
+        if (menu.visible) hideMenu('escape')
+        else if (clearSelections()) refreshAllPanels()
+      }
       escapePressed = escapeDown
     } catch (error) {
       reportError('poll', error)
@@ -3133,6 +3391,25 @@ const server = createServer((req, res) => {
       },
       /** 所有回答窗口（多窗并存；旧的 panel/ui 字段取"最近显示的那扇"）。 */
       panels: panels.map((record) => {
+        // 多轮历史与正文选区（手工验收/排障用：轮数、当前选中范围、可复制全文长度）。
+        // 注意 selection 是 modelText 的全局 UTF-16 偏移，不是屏幕坐标。
+        const historyTurns = record.history.turns
+        const historySelection = record.ui.selection
+        const historyModel = record.ui.model
+        const selectedText = historySelection === null || historySelection === undefined || historyModel === null || historyModel === undefined
+          ? ''
+          : selectionText(historyModel, historySelection)
+        const historyInfo = {
+          turns: historyTurns.length,
+          running: historyTurns.some((turn) => turn.status === 'running'),
+          kinds: historyTurns.map((turn) => turn.kind),
+          statuses: historyTurns.map((turn) => turn.status),
+          selection: historySelection === null || historySelection === undefined
+            ? null
+            : { start: historySelection.start, end: historySelection.end, chars: selectedText.length },
+          docChars: Array.isArray(historyModel?.fragments) ? String(record.ui.docText ?? '').length : 0,
+          fragments: Array.isArray(historyModel?.fragments) ? historyModel.fragments.length : 0,
+        }
         // 每扇卡的真实窗口状态（多卡时"点不中/没反应"就靠这几个字段定位，不再只有 primary 一扇有）。
         // `hits` 是这扇窗最近 8 次 WM_NCHITTEST 的判定（是哪个区、用的哪个原点）——多卡并存时
         // 以前只有 primary 那扇能看到，出问题的那扇偏偏不是它。
@@ -3149,6 +3426,8 @@ const server = createServer((req, res) => {
           feedback: record.ui.copyFeedback ?? '',
           picking: record.picking === true,
           askInput: record.ui.askInput === true,
+          /** 多轮历史 + 正文选区状态（见上面 historyInfo 的注释）。 */
+          history: historyInfo,
           win: debug === null
             ? null
             : {

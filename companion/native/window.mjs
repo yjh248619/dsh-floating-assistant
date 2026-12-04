@@ -14,6 +14,7 @@ const WM = {
   SETCURSOR: 0x0020,
   ERASEBKGND: 0x0014,
   NCHITTEST: 0x0084,
+  MOUSEACTIVATE: 0x0021,
   LBUTTONDOWN: 0x0201,
   LBUTTONUP: 0x0202,
   CAPTURECHANGED: 0x0215,
@@ -85,6 +86,16 @@ export function hitTestCode(zone) {
  *   调用方要做的只有"按新缩放重排 DIP 内容"。
  * @param options.onZOrderChanged - (state) => void，窗口的 z 序变了（点标题栏、拖动循环
  *   都会把窗口抬到最前）时回调；贴在它上面的独立小窗要借此重新压回最上层。
+ * @param options.onSelectStart - (x, y, state) => void，在正文按下并进入拖选（`onMouseDown`
+ *   返回 'select' 时触发；第三个参数与其它回调一致，是 state.data）。
+ * @param options.onSelectUpdate - (x, y, state) => void，拖选中鼠标移动；窗口持有 capture，
+ *   所以拖出卡片也会继续回调，坐标可能为负。
+ * @param options.onSelectEnd - (x, y, state) => void，拖选结束（正常松手、捕获被系统抢走、
+ *   或 hide/destroy 拆除时都会补一次，保证上层不会以为还在拖）。
+ * @param options.onDoubleClick - (x, y, state) => void，500ms/4px 内的第二次按下；本次
+ *   抬起不再发 onClick。
+ * @param options.onCopyKey - (state) => void，拖选中或选区存在期间检测到 Ctrl+C（键盘轮询，
+ *   按住只触发一次；见 pollCopyKey）。
  */
 /**
  * koffi 的类型名是**全局**的：同进程里创建第二个窗口时再定义同名结构体会抛
@@ -174,6 +185,11 @@ export function createNativeWindow(options) {
     GetCursorPos: user32.func('bool GetCursorPos(_Out_ DST_NW_POINT *pt)'),
     SetCapture: user32.func('void *SetCapture(void *hwnd)'),
     ReleaseCapture: user32.func('bool ReleaseCapture()'),
+    /**
+     * 读按键的物理状态。为什么必须轮询而不是收 WM_KEYDOWN：本窗口带 WS_EX_NOACTIVATE，
+     * 永远拿不到键盘焦点，按键消息不会进窗口过程（详见 pollCopyKey 的注释）。
+     */
+    GetAsyncKeyState: user32.func('int16 GetAsyncKeyState(int vKey)'),
     SetCursor: user32.func('void *SetCursor(void *cursor)'),
     LoadCursorW: user32.func('void *LoadCursorW(void *instance, const char16_t *name)'),
     TrackMouseEvent: user32.func('bool TrackMouseEvent(_Inout_ DST_NW_TRACKMOUSEEVENT *event)'),
@@ -211,6 +227,16 @@ export function createNativeWindow(options) {
   const ULW_ALPHA = 0x00000002
   const AC_SRC_OVER = 0x00
   const AC_SRC_ALPHA = 0x01
+  /** 双击判定阈值：两次按下的间隔（ms）与位移（像素，曼哈顿距离）。 */
+  const DOUBLE_CLICK_MS = 500
+  const DOUBLE_CLICK_PX = 4
+  /** WM_MOUSEACTIVATE 的返回值：只处理鼠标、不激活窗口（不抢前台焦点）。 */
+  const MA_NOACTIVATE = 3
+  /** 拖选重绘合帧上限：约 16ms 一帧（60fps 量级），长回答拖选时不再每个 move 全量重建 DIB。 */
+  const SELECT_PAINT_MS = 16
+  /** 轮询用的虚拟键码：Ctrl 与字母 C。 */
+  const VK_CONTROL = 0x11
+  const VK_C = 0x43
 
   const state = {
     hwnd: null,
@@ -235,11 +261,30 @@ export function createNativeWindow(options) {
     scale: null,
     /** 正在处理一次缩放变化（防止重排触发的 WM_SIZE 又进来套娃）。 */
     dpiBusy: false,
+    /**
+     * 正在拖选正文：{ startX, startY, lastX, lastY }。非 null 时窗口持有鼠标捕获，
+     * 对应 WM_LBUTTONUP / WM_CAPTURECHANGED 收尾（见这两处）。
+     */
+    selecting: null,
+    /**
+     * 上层同步过来的"当前存在选区"。Ctrl+C 轮询与滚轮清选区都只看它（和 selecting），
+     * 平时一次不查键——避免常驻轮询开销（见 setSelectionActive / pollCopyKey）。
+     */
+    selectionActive: false,
+    /** 滚轮到达时本来有选区：置 true 让上层知道该清选区（上层读 win.state.wheelCleared）。 */
+    wheelCleared: false,
+    /** Ctrl+C 的边沿检测锁存：上一次轮询时组合键是否已按下（按住只触发一次）。 */
+    copyLatched: false,
+    /** 双击的第二次按下已经消费掉 click 语义：抬起时不要再发 onClick。 */
+    doubleClickPending: false,
   }
 
   let className = null
   let wndProc = null
   let timer = null
+  /** 拖选重绘的合帧定时器与脏标记（见 invalidateSelectionSoon）。 */
+  let selectPaintTimer = null
+  let selectPaintDirty = false
   const message = {}
   /** 最近收到的消息 id（排障用：能看到 Windows 到底发了什么过来）。 */
   const recentMessages = []
@@ -414,6 +459,93 @@ export function createNativeWindow(options) {
   }
 
   /**
+   * 取消还没落地的合帧重绘（hide/destroy/选择结束时用，避免对已隐藏/已销毁的窗口再画一帧）。
+   */
+  function cancelSelectionPaint() {
+    selectPaintDirty = false
+    if (selectPaintTimer !== null) clearTimeout(selectPaintTimer)
+    selectPaintTimer = null
+  }
+
+  /**
+   * 拖选中的合帧重绘：至多约 16ms 一帧。
+   *
+   * 为什么不能每个 WM_MOUSEMOVE 都同步 invalidate：paint() 每次都要重建 DIB 并
+   * UpdateLayeredWindow，长回答上拖选时 move 消息比屏幕刷新密得多，主线程会被重绘占满
+   * （而主线程还要跑 HTTP/SSE 和消息泵）。这里用脏标记 + 一个 setTimeout 把一帧内的多次
+   * move 合并成一次绘制。**只给选择态用**：show/hide/尺寸/DPI/悬停等关键路径仍然走同步
+   * invalidate，语义不变（拖选高亮晚一帧肉眼看不出，但掉帧会很明显）。
+   */
+  function invalidateSelectionSoon() {
+    selectPaintDirty = true
+    if (selectPaintTimer !== null) return
+    selectPaintTimer = setTimeout(() => {
+      selectPaintTimer = null
+      if (!selectPaintDirty) return
+      selectPaintDirty = false
+      // 还没拖完才补这一帧；已经结束的选择由 onSelectEnd 之后上层的同步重绘负责。
+      if (state.hwnd === null || state.destroyed || state.selecting === null) return
+      paint()
+    }, SELECT_PAINT_MS)
+    selectPaintTimer.unref?.()
+  }
+
+  /**
+   * 读 Ctrl+C 的物理按下状态。
+   *
+   * 为什么用 GetAsyncKeyState 轮询而不是收 WM_KEYDOWN：卡片是 WS_EX_NOACTIVATE 的
+   * 分层窗，系统永远不把键盘焦点给它，按键消息根本到不了窗口过程；而选区只存在很短
+   * 时间，为它单装 WH_KEYBOARD_LL 全局钩子风险太高（全局钩子会拖慢整机输入、还可能
+   * 被杀软拦），所以只借用已有的 8ms 消息泵顺带查一下按键的物理状态。
+   */
+  function copyKeysDown() {
+    const ctrl = (Number(u.GetAsyncKeyState(VK_CONTROL)) & 0x8000) !== 0
+    const c = (Number(u.GetAsyncKeyState(VK_C)) & 0x8000) !== 0
+    return ctrl && c
+  }
+
+  /**
+   * Ctrl+C 边沿检测：按住只触发一次。
+   *
+   * 只在"正在拖选或选区存在"时执行（平时一次键都不用查，避免常驻轮询开销）。
+   * 进入选区时上层会调 setSelectionActive(true)，那里把 copyLatched 基线设成当前的
+   * 按键状态——用户可能选之前就在按 Ctrl+C（刚复制过别的东西），不能一进选区就当成
+   * "按了一次"。
+   */
+  function pollCopyKey() {
+    if (state.selecting === null && state.selectionActive !== true) return
+    const down = copyKeysDown()
+    if (down && !state.copyLatched) {
+      state.copyLatched = true
+      options.onCopyKey?.(state.data)
+    } else if (!down) {
+      state.copyLatched = false
+    }
+  }
+
+  /**
+   * 拆除路径（hide/destroy）收掉选择态与鼠标捕获。
+   *
+   * ⚠️ 顺序：先把 state.selecting 清掉再 ReleaseCapture。ReleaseCapture 会同步派发
+   * WM_CAPTURECHANGED，那里也负责收尾；不清的话 onSelectEnd 会被回调两次（踩点）。
+   * 松手事件仍要补发一次：上层若以为还在拖选，高亮会残留、后续点击也会被吞。
+   */
+  function endSelectionForTeardown() {
+    cancelSelectionPaint()
+    const selecting = state.selecting
+    state.selecting = null
+    state.selectionActive = false
+    state.wheelCleared = false
+    state.copyLatched = false
+    state.doubleClickPending = false
+    if (selecting === null) return
+    if (state.hwnd !== null) u.ReleaseCapture()
+    const x = selecting.lastX ?? selecting.startX
+    const y = selecting.lastY ?? selecting.startY
+    options.onSelectEnd?.(x, y, state.data)
+  }
+
+  /**
    * 让窗口在任务栏里占一个按钮（或撤掉）。
    *
    * 窗口创建时带 WS_EX_TOOLWINDOW：工具窗不进任务栏、不抢焦点，适合划词浮层。
@@ -466,6 +598,12 @@ export function createNativeWindow(options) {
   /** 窗口过程。 */
   function handleMessage(hwnd, msg, wParam, lParam) {
     switch (msg) {
+      case WM.MOUSEACTIVATE:
+        // 本窗口是 WS_EX_NOACTIVATE 的置顶分层浮层：点击卡片只该处理鼠标，绝不能把
+        // 前台从用户正在用的应用抢走（否则点一下卡片，用户原来在敲的输入框就失焦了）。
+        // DefWindowProc 的默认行为虽然也是不激活，但显式返回 MA_NOACTIVATE 才不依赖默认值，
+        // 将来改样式/换系统版本也不会把这个语义带跑。
+        return MA_NOACTIVATE
       case WM.NCHITTEST: {
         const x = (Number(lParam) & 0xffff) << 16 >> 16
         const y = (Number(lParam) >> 16) << 16 >> 16
@@ -498,6 +636,16 @@ export function createNativeWindow(options) {
       case WM.MOUSEMOVE: {
         const x = (Number(lParam) & 0xffff) << 16 >> 16
         const y = (Number(lParam) >> 16) << 16 >> 16
+        // 拖选优先：选择期间窗口持有 capture，鼠标移出卡片也会把消息送回来，坐标超出
+        // 卡片（负数）是正常的，允许拖到卡片外继续选。
+        if (state.selecting !== null) {
+          state.selecting.lastX = x
+          state.selecting.lastY = y
+          options.onSelectUpdate?.(x, y, state.data)
+          // 不合帧的话长回答拖选会每个 move 全量重建 DIB，把主线程占满（见 invalidateSelectionSoon）。
+          invalidateSelectionSoon()
+          return 0
+        }
         if (state.drag !== null) {
           // 拖动用**屏幕坐标**算：窗口在光标下移动，客户区坐标会跟着变。
           const cursor = {}
@@ -529,12 +677,38 @@ export function createNativeWindow(options) {
         const x = (Number(lParam) & 0xffff) << 16 >> 16
         const y = (Number(lParam) >> 16) << 16 >> 16
         const intent = options.onMouseDown?.(x, y, state.data) ?? 'click'
-        state.lastDown = { x, y, intent, at: Date.now() }
+        // 双击判定必须在覆盖 state.lastDown 之前算：比较的是"上一次按下"。
+        // 位移用曼哈顿距离（和下面拖动 4px 阈值同一口径，不追求圆的精确）。
+        // 标题栏/拖动意图不参与：点两下标题栏不该被当成"双击选词"，也不能扰乱 state.drag。
+        const previous = state.lastDown ?? null
+        const now = Date.now()
+        const double = previous !== null
+          && intent !== 'drag' && previous.intent !== 'drag'
+          && now - previous.at < DOUBLE_CLICK_MS
+          && Math.abs(x - previous.x) + Math.abs(y - previous.y) < DOUBLE_CLICK_PX
+        state.lastDown = { x, y, intent, at: now, double }
+        state.doubleClickPending = double
+        if (double) {
+          // 双击的第二次按下：整段 click 语义（onPressed / 抬起时的 onClick）都跳过，
+          // 只把坐标交给上层做选词；否则"双击选词"会顺带触发单击动作（比如把卡片关掉）。
+          options.onDoubleClick?.(x, y, state.data)
+          return 0
+        }
         if (intent === 'drag') {
           const cursor = {}
           u.GetCursorPos(cursor)
           state.drag = { screenX: cursor.x, screenY: cursor.y, winX: state.x, winY: state.y, moved: false }
           u.SetCapture(hwnd)
+        }
+        if (intent === 'select') {
+          // 进入拖选：记起点、抓住鼠标（保证拖出卡片后还能收到 move/up），并把 Ctrl+C
+          // 的锁存基线对齐到"此刻是否按着"，避免一进选区就误触发一次复制。
+          state.selecting = { startX: x, startY: y, lastX: x, lastY: y }
+          state.wheelCleared = false
+          state.copyLatched = copyKeysDown()
+          u.SetCapture(hwnd)
+          options.onSelectStart?.(x, y, state.data)
+          return 0
         }
         if (options.onPressed?.(x, y, state.data) === true) invalidate()
         return 0
@@ -542,6 +716,23 @@ export function createNativeWindow(options) {
       case WM.LBUTTONUP: {
         const x = (Number(lParam) & 0xffff) << 16 >> 16
         const y = (Number(lParam) >> 16) << 16 >> 16
+        // 双击的第二次抬起：click 语义已经在 down 时吞掉了，这里不能再发 onClick，
+        // 否则双击选词会顺带触发单击动作。
+        if (state.doubleClickPending) {
+          state.doubleClickPending = false
+          state.lastUp = { x, y, at: Date.now() }
+          return 0
+        }
+        if (state.selecting !== null) {
+          // ⚠️ 顺序要紧：先清 state.selecting 再 ReleaseCapture。ReleaseCapture 会同步
+          // 派发 WM_CAPTURECHANGED，不清的话那里还会再调一次 onSelectEnd（重复收尾）。
+          // 松手时只发 onSelectEnd、不再走 onClick：免得"松手选词"和"点击按钮/切换"打架。
+          state.selecting = null
+          state.lastUp = { x, y, at: Date.now() }
+          u.ReleaseCapture()
+          options.onSelectEnd?.(x, y, state.data)
+          return 0
+        }
         if (state.drag !== null) {
           const drag = state.drag
           state.drag = null
@@ -561,6 +752,17 @@ export function createNativeWindow(options) {
       }
       case WM.CAPTURECHANGED:
         state.drag = null
+        state.doubleClickPending = false
+        // 拖选中捕获被系统抢走（Alt+Tab、别的窗口 SetCapture、锁屏等）时也要收尾：
+        // 否则选择态一直挂着，下一次 mouseup 还会发 onSelectEnd、Ctrl+C 轮询也停不下来。
+        // 坐标用最后已知点，没有移动过就退回起点。
+        if (state.selecting !== null) {
+          const selecting = state.selecting
+          state.selecting = null
+          const x = selecting.lastX ?? selecting.startX
+          const y = selecting.lastY ?? selecting.startY
+          options.onSelectEnd?.(x, y, state.data)
+        }
         return 0
       case WM.RBUTTONDOWN: {
         const x = (Number(lParam) & 0xffff) << 16 >> 16
@@ -616,6 +818,9 @@ export function createNativeWindow(options) {
       }
       case WM.MOUSEWHEEL: {
         const delta = (Number(wParam) >> 16) << 16 >> 16
+        // 滚轮说明用户在翻内容，选区高亮坐标会随滚动失效：置 wheelCleared 让上层清选区，
+        // 但**不吞**滚轮——原有滚动回调必须照跑，否则正文就滚不动了。
+        if (state.selectionActive === true || state.selecting !== null) state.wheelCleared = true
         if (options.onWheel?.(delta, state.data) === true) invalidate()
         return 0
       }
@@ -764,6 +969,9 @@ export function createNativeWindow(options) {
       // 消息泵：PeekMessage 轮询，避免阻塞伴生进程的事件循环
       timer = setInterval(() => {
         try {
+          // Ctrl+C 只能靠轮询（WS_EX_NOACTIVATE 拿不到键盘焦点），复用这条 8ms 泵，
+          // 不另起定时器；pollCopyKey 内部只在有选区时真去查键（平时零开销）。
+          pollCopyKey()
           let guard = 0
           while (u.PeekMessageW(message, null, 0, 0, 1 /* PM_REMOVE */) && guard < 200) {
             guard += 1
@@ -794,6 +1002,9 @@ export function createNativeWindow(options) {
     },
     hide() {
       state.visible = false
+      // 藏窗口前必须收掉选择态与鼠标捕获：窗口都看不见了还抓着 capture，用户在外面
+      // 松开鼠标也收不到，capture 就一直悬在已隐藏的窗口上，外部应用像卡住一样。
+      endSelectionForTeardown()
       if (state.hwnd !== null) u.ShowWindow(state.hwnd, SW_HIDE)
     },
     /** 真·最小化到任务栏 / 从任务栏恢复（自绘标题条是另一条路径，见 ui.minimized）。 */
@@ -846,9 +1057,24 @@ export function createNativeWindow(options) {
       invalidate()
     },
     data: () => state.data,
+    /**
+     * 上层在选区建立/清除时同步过来（供 Ctrl+C 轮询与滚轮清选区判断，避免常驻轮询）。
+     * 进入选区时把按键锁存基线设成"当前物理按键状态"：用户可能选之前就按着 Ctrl+C
+     * （刚在别处复制过），不能一进选区就当成按了一次。
+     */
+    setSelectionActive(active) {
+      state.selectionActive = active === true
+      state.wheelCleared = false
+      state.copyLatched = state.selectionActive ? copyKeysDown() : false
+    },
+    /** 选区状态快照（排障/上层核对用；真值仍以 state 为准）。 */
+    selection: () => ({ selecting: state.selecting, active: state.selectionActive, wheelCleared: state.wheelCleared }),
     destroy() {
       if (timer !== null) clearInterval(timer)
       timer = null
+      // 销毁窗口前先放掉 mouse capture 并清选择态：窗口没了还留着 capture 会拖住整个
+      // 消息流（外部应用收不到松开）；拖到一半被销毁也要补一次 onSelectEnd 给上层。
+      endSelectionForTeardown()
       if (state.hwnd !== null) {
         // 最小化/隐藏在任务栏里的窗口，DestroyWindow 可能失败或留下看不见的壳：
         // 先还原、再隐藏、再销毁，最后确认一次，避免"记录没了、窗口还在"的孤儿窗。
