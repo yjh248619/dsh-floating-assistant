@@ -14,9 +14,10 @@
  */
 import { spawn, spawnSync } from 'node:child_process'
 import { createServer } from 'node:http'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 
+import { loadExcludedApps, normalizeAppKey } from './app-filter.mjs'
 import { createContextReader } from './context.mjs'
 import { createGestureDetector, createLatestQueue } from './gesture.mjs'
 import { confirmPick, readFileSlice, resolveWithinRoots } from './materials/read.mjs'
@@ -2168,16 +2169,28 @@ async function loadWindowConsent() {
   }
 }
 
-/** 这次选区来自哪个 exe（小写 basename）；读不到返回空串。 */
-function consentKeyFor(record) {
-  const pid = Number(record?.selection?.sourcePid)
+/** 进程 exe 的小写 basename；读不到返回空串。 */
+function exeKeyForPid(pid) {
   if (!(pid > 0) || api === null) return ''
   try {
-    const image = String(processImage(api, pid) ?? '')
-    const base = image.replace(/\\/g, '/').split('/').pop().toLowerCase()
-    return base.slice(0, 80)
+    return normalizeAppKey(String(processImage(api, pid) ?? ''))
   } catch {
     return ''
+  }
+}
+
+/** 这次选区来自哪个 exe（小写 basename）；读不到返回空串。 */
+function consentKeyFor(record) {
+  return exeKeyForPid(Number(record?.selection?.sourcePid))
+}
+
+/** 用户在「设置 → 划词工具」的排除名单里列了这个 exe？改完立即生效。 */
+function isExcludedApp(pid) {
+  try {
+    const home = typeof process.env.DSH_HOME === 'string' && process.env.DSH_HOME !== '' ? process.env.DSH_HOME : join(homedir(), '.dsh')
+    return loadExcludedApps(join(home, 'dsh-floating-assistant.json')).has(exeKeyForPid(pid))
+  } catch {
+    return false
   }
 }
 
@@ -3141,6 +3154,13 @@ async function handleGesture(gesture, isCurrent) {
     return rect !== null && inRect(pressPoint, rect)
   })
   if (overMenu || overPanel || overPanelPress) return
+  const selectionPid = foregroundPid()
+  if (isExcludedApp(selectionPid)) {
+    state.lastMenuDecision = { open: false, reason: 'excluded-app', kind: gesture.kind, at: Date.now() }
+    const bucket = `closed:${gesture.kind}:excluded-app`
+    state.reasonCounts[bucket] = (state.reasonCounts[bucket] ?? 0) + 1
+    return
+  }
   const selection = {
     text: '',
     /** 这段文字是从哪一步读到的（uia-prefetch / uia-fresh / clipboard / preset）。 */
@@ -3158,7 +3178,7 @@ async function handleGesture(gesture, isCurrent) {
     at: Date.now(),
     kind: gesture.kind,
     /** 这次划词发生在哪个进程的窗口里（0 = 读不到）：DSH 自己的 → 当前会话，别的 → 新会话。 */
-    sourcePid: foregroundPid(),
+    sourcePid: selectionPid,
     /** 手势那一刻的前台窗口句柄：深度读窗口文本时按句柄找，避免卡片挡住落点后读错窗口。 */
     hwnd: api === null ? null : api.GetForegroundWindow(),
     /** 手势那一刻的前台窗口摘要（排障：确认 sourcePid 是谁）。 */
